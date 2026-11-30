@@ -64,7 +64,7 @@ import os
 import time
 import threading
 from flask import Flask, request, jsonify
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 # ─────────────────────────────────────────
 # 🔑 API 설정
@@ -144,7 +144,15 @@ STOP_LOSS_PCT       = 0.003     # 손절 가격 -0.3%
 MONITOR_INTERVAL    = float(os.environ.get("MONITOR_INTERVAL", "5"))  # 모니터링 루프 간격 (초, 환경변수로 조정 가능)
 # 상태 저장 파일. Render 에서 재배포·재시작 후에도 유지하려면 유료 플랜의 Disk 를 /var/data 에 붙이고
 # 환경변수 STATE_FILE=/var/data/bot_state.json 으로 지정하세요. (디스크가 없으면 프로세스 재시작까지만 유지)
+# 코드 버전 표시 (/status 와 시작 로그에 나옴 → 올린 파일이 최신인지 확인용)
+BOT_VERSION         = "2026-11-30 v3 (SL/TP 체결 오판 방지 + 15분 즉시기록)"
 STATE_FILE          = os.environ.get("STATE_FILE", "bot_state.json")
+# 신호 기록 파일 (모든 웹훅 신호를 한 줄씩 JSON 으로 저장 → 나중에 즉시진입 vs 봉마감진입 비교용)
+SIGNAL_LOG          = os.environ.get("SIGNAL_LOG", os.path.join(os.path.dirname(STATE_FILE) or ".", "signals.jsonl"))
+# 1시간·4시간은 "mode":"intrabar" 알림만 매매, 표시 없는(옛 봉마감) 알림은 기록만 (false 로 두면 옛 알림도 매매)
+SHADOW_CLOSE        = os.environ.get("SHADOW_CLOSE", "true").lower() == "true"
+# 15분은 반대로: 표시 없는(옛 봉마감) 알림이 매매하고, "mode":"intrabar"(즉시) 알림은 기록만 (비교 데이터용). false 면 15분 즉시 알림도 매매
+SHADOW_15M_INTRABAR = os.environ.get("SHADOW_15M_INTRABAR", "true").lower() == "true"
 COOLDOWN_AFTER_SL   = 4 * 3600  # 포지션이 청산된 시나리오는 이 시간(초) 동안 신호 무시 (익절·손절 공통)
 
 # ─────────────────────────────────────────
@@ -370,8 +378,14 @@ def list_open_orders(exchange):
     try:
         normal = exchange.fetch_open_orders(SYMBOL)
         trig   = exchange.fetch_open_orders(SYMBOL, None, None, {"trigger": True})
+        extra = []
+        for p in ({"trigger": True, "planType": "profit_loss"}, {"stop": True, "planType": "profit_loss"}):
+            try:
+                extra += exchange.fetch_open_orders(SYMBOL, None, None, p)
+            except Exception:
+                pass
         seen, merged = set(), []
-        for o in list(normal) + list(trig):
+        for o in list(normal) + list(trig) + list(extra):
             if o["id"] not in seen:
                 seen.add(o["id"])
                 merged.append(o)
@@ -407,6 +421,38 @@ def get_order_status(exchange, order_id):
             except Exception:
                 pass
     return "closed"
+
+
+def _pos_qty(position):
+    try:
+        return abs(float(position.get("contracts") or 0))
+    except Exception:
+        return 0.0
+
+
+def sl_really_filled(exchange, sl_id, position):
+    """손절 체결 판정: 주문 조회가 'closed' 이고 + 포지션이 실제로 거의 사라졌을 때만 True.
+    (트리거 주문은 목록 조회에 안 잡혀 '없음=체결됨' 으로 오판되는 경우가 있어, 포지션이 그대로면 무시)"""
+    if not sl_id or get_order_status(exchange, sl_id) != "closed":
+        return False
+    with state_lock:
+        exp = state["expected_qty"]
+    act = _pos_qty(position)
+    if exp > 0 and act >= exp * 0.5:
+        log.warning(f"⚠️ SL '체결' 응답이나 포지션 {act:.4f}/{exp:.4f} BTC 그대로 → 조회 오류로 보고 무시")
+        return False
+    return True
+
+
+def tp_really_filled(exchange, tp_id, position, base_qty, min_drop):
+    """익절 체결 판정: 주문 조회가 'closed' 이고 + 포지션 수량이 min_drop 이상 줄었을 때만 True"""
+    if not tp_id or get_order_status(exchange, tp_id) != "closed":
+        return False
+    act = _pos_qty(position)
+    if base_qty > 0 and act > base_qty - min_drop:
+        log.warning(f"⚠️ TP '체결' 응답이나 포지션 {act:.4f}/{base_qty:.4f} BTC 거의 그대로 → 조회 오류로 보고 무시")
+        return False
+    return True
 
 
 # ─────────────────────────────────────────
@@ -921,7 +967,7 @@ def monitor_loop():
                         continue
 
                 # 보호용 SL(안전장치 B) 체결 확인
-                if sl_order_id and get_order_status(exchange, sl_order_id) == "closed":
+                if sl_order_id and sl_really_filled(exchange, sl_order_id, position):
                     log.info("📉 1차 보호용 SL 체결 → 포지션 청산 완료")
                     with state_lock:
                         start_tf = state["timeframe"]
@@ -1006,7 +1052,9 @@ def monitor_loop():
 
                 # ── TP1 체결 확인 ──
                 if tp_order_id:
-                    tp_status = get_order_status(exchange, tp_order_id)
+                    _r1g = current_scenario()["tp1_close_ratio"]
+                    tp_status = "closed" if tp_really_filled(exchange, tp_order_id, position,
+                                                             total_qty, total_qty * _r1g * 0.5) else "open"
                     if tp_status == "closed":
                         log.info(f"🎉 2차 TP1 {current_scenario()['tp1_close_ratio']:.0%} 체결! → SL 본전으로 이동 + TP2 예약")
 
@@ -1069,7 +1117,7 @@ def monitor_loop():
 
                 # SL 체결 확인
                 if sl_order_id:
-                    sl_status = get_order_status(exchange, sl_order_id)
+                    sl_status = "closed" if sl_really_filled(exchange, sl_order_id, position) else "open"
                     if sl_status == "closed":
                         log.info("📉 2차 SL 체결 → 포지션 청산 완료")
                         with state_lock:
@@ -1094,7 +1142,10 @@ def monitor_loop():
 
                 # TP2 체결 확인
                 if tp2_order_id:
-                    tp2_status = get_order_status(exchange, tp2_order_id)
+                    with state_lock:
+                        _exp3 = state["expected_qty"]
+                    tp2_status = "closed" if tp_really_filled(exchange, tp2_order_id, position, _exp3,
+                                                              total_qty * current_scenario()["tp2_close_ratio"] * 0.5) else "open"
                     if tp2_status == "closed":
                         log.info("🎉 TP2 체결! → 남은 수량 본전 SL로 보호 → 완전 청산까지 새 진입 금지")
 
@@ -1133,7 +1184,7 @@ def monitor_loop():
 
                 # 본전 SL 체결 확인
                 if sl_order_id2:
-                    sl2_status = get_order_status(exchange, sl_order_id2)
+                    sl2_status = "closed" if sl_really_filled(exchange, sl_order_id2, position) else "open"
                     if sl2_status == "closed":
                         log.info("📉 본전 SL 체결 → 잔여 포지션 청산 완료")
                         with state_lock:
@@ -1247,6 +1298,20 @@ def signal_worker():
         time.sleep(0.25)
 
 
+def log_signal(data, tf_key, mode, action):
+    """모든 신호를 SIGNAL_LOG 에 한 줄 JSON 으로 추가 (실패해도 매매에는 영향 없음)"""
+    try:
+        rec = {"ts": time.time(),
+               "kst": datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S"),
+               "tf": tf_key, "dir": str(data.get("direction", "")).lower(), "mode": mode, "action": action,
+               "high": data.get("candle_high"), "low": data.get("candle_low"), "price": data.get("price"),
+               "open": data.get("open"), "volume": data.get("volume"), "oi": data.get("oi"), "bar_time": data.get("bar_time")}
+        with open(SIGNAL_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log.warning(f"신호 기록 실패: {e}")
+
+
 @app.route("/webhook", methods=["POST"])
 def webhook():
     """
@@ -1281,6 +1346,17 @@ def webhook():
             msg = f"timeframe 값이 없거나 잘못됨: '{tf_raw}' (15 / 60 / 240 중 하나여야 함)"
             log.warning(f"❌ {msg}")
             return jsonify({"error": msg}), 400
+
+        mode = str(data.get("mode", "")).strip().lower() or "close"
+        if SHADOW_CLOSE and tf_key in ("1h", "4h") and mode != "intrabar":
+            log_signal(data, tf_key, mode, "recorded_only")
+            log.info(f"📝 [{tf_key}] 봉마감(기록 전용) 신호 → 매매 안 함, 기록만")
+            return jsonify({"status": "recorded", "timeframe": tf_key}), 200
+        if SHADOW_15M_INTRABAR and tf_key == "15m" and mode == "intrabar":
+            log_signal(data, tf_key, mode, "recorded_only")
+            log.info("📝 [15m] 즉시(봉중간) 신호 → 매매 안 함, 기록만 (15분은 봉마감 알림으로 매매)")
+            return jsonify({"status": "recorded", "timeframe": tf_key}), 200
+        log_signal(data, tf_key, mode, "queued")
 
         with pending_lock:
             pending_signals.append({"tf": tf_key, "data": data, "t": time.time()})
@@ -1492,6 +1568,22 @@ def process_signal(data):
 # ─────────────────────────────────────────
 # 상태 확인 엔드포인트
 # ─────────────────────────────────────────
+@app.route("/signals", methods=["GET"])
+def signals_view():
+    """최근 신호 기록 (토큰 필요): /signals?token=...&n=100"""
+    if request.args.get("token") != WEBHOOK_TOKEN:
+        return jsonify({"error": "Unauthorized"}), 401
+    try:
+        n = int(request.args.get("n", 100))
+        with open(SIGNAL_LOG, encoding="utf-8") as f:
+            lines = f.readlines()[-n:]
+        return jsonify([json.loads(x) for x in lines])
+    except FileNotFoundError:
+        return jsonify([])
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/status", methods=["GET"])
 def status():
     try:
@@ -1518,6 +1610,7 @@ def status():
             "cooldown_minutes_left": {k: round(cooldown_remaining(k) / 60, 1) for k in SCENARIOS},
             "position":     pos_info,
             "threads":      threads,
+            "version":      BOT_VERSION,
         }), 200
 
     except Exception as e:
@@ -1570,7 +1663,7 @@ def start_monitor():
                 t = threading.Thread(target=fn, daemon=True, name=key)
                 t.start()
                 _threads[key] = t
-                log.info(f"🧵 {key} 스레드 가동 (pid {pid})")
+                log.info(f"🧵 {key} 스레드 가동 (pid {pid}) · 버전 {BOT_VERSION}")
 
 
 @app.before_request
