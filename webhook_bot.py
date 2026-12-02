@@ -61,6 +61,7 @@ import ccxt
 import json
 import logging
 import os
+import sys
 import time
 import threading
 from flask import Flask, request, jsonify
@@ -145,7 +146,7 @@ MONITOR_INTERVAL    = float(os.environ.get("MONITOR_INTERVAL", "5"))  # 모니�
 # 상태 저장 파일. Render 에서 재배포·재시작 후에도 유지하려면 유료 플랜의 Disk 를 /var/data 에 붙이고
 # 환경변수 STATE_FILE=/var/data/bot_state.json 으로 지정하세요. (디스크가 없으면 프로세스 재시작까지만 유지)
 # 코드 버전 표시 (/status 와 시작 로그에 나옴 → 올린 파일이 최신인지 확인용)
-BOT_VERSION         = "2026-11-30 v3 (SL/TP 체결 오판 방지 + 15분 즉시기록)"
+BOT_VERSION         = "2026-12-02 v4 (처리 멈춤 자동복구 + 마스터 스레드 제거)"
 STATE_FILE          = os.environ.get("STATE_FILE", "bot_state.json")
 # 신호 기록 파일 (모든 웹훅 신호를 한 줄씩 JSON 으로 저장 → 나중에 즉시진입 vs 봉마감진입 비교용)
 SIGNAL_LOG          = os.environ.get("SIGNAL_LOG", os.path.join(os.path.dirname(STATE_FILE) or ".", "signals.jsonl"))
@@ -252,6 +253,7 @@ def get_exchange():
         "password": API_PASSPHRASE,
         "options": {"defaultType": "swap"},
         "enableRateLimit": True,
+        "timeout": 15000,          # 거래소 응답을 최대 15초만 기다림 (무한 대기 방지)
     })
 
 
@@ -1250,8 +1252,41 @@ pending_lock    = threading.Lock()
 last_signal_result = {"tf": None, "code": None}   # 마지막으로 처리된 신호 (디버그·테스트용)
 
 
+# 신호 처리기가 한 곳(예: 거래소 응답 대기)에서 SIGNAL_STUCK_LIMIT 초 넘게 멈추면 버리고 새로 시작
+SIGNAL_STUCK_LIMIT = 90
+KICK_DRAIN         = True          # 웹훅이 들어올 때마다 그 프로세스에서 직접 처리도 시도 (테스트에서만 False)
+_drain_lock        = threading.Lock()
+_drain_info        = {"since": None}
+
+
 def drain_signals(force=False):
-    """대기 중인 신호를 처리. 가장 큰 시간봉 1개만 진입, 나머지는 버림. 처리했으면 True"""
+    """대기 중인 신호를 처리. 가장 큰 시간봉 1개만 진입, 나머지는 버림. 처리했으면 True
+    (한 번에 하나만 실행. 이전 처리가 너무 오래 멈춰 있으면 교체)"""
+    global _drain_lock
+    lk = _drain_lock
+    if not lk.acquire(blocking=False):
+        since = _drain_info["since"]
+        if since is not None and time.time() - since > SIGNAL_STUCK_LIMIT:
+            log.error(f"⚠️ 신호 처리가 {time.time() - since:.0f}초째 멈춰 있음 → 처리기를 새로 교체")
+            _drain_lock = threading.Lock()
+            lk = _drain_lock
+            lk.acquire()
+            with state_lock:
+                state["entering"] = False
+        else:
+            return False
+    try:
+        _drain_info["since"] = time.time()
+        return _drain_signals_inner(force)
+    finally:
+        _drain_info["since"] = None
+        try:
+            lk.release()
+        except RuntimeError:
+            pass
+
+
+def _drain_signals_inner(force=False):
     with pending_lock:
         if not pending_signals:
             return False
@@ -1296,6 +1331,16 @@ def signal_worker():
         except Exception as e:
             log.error(f"신호 워커 오류: {e}")
         time.sleep(0.25)
+
+
+def _kick_drain(tf_key):
+    """웹훅을 받은 바로 그 프로세스에서 신호 처리를 직접 시도 (상시 워커 스레드가 죽어 있어도 처리되게)"""
+    try:
+        if tf_key != "4h":
+            time.sleep(SIGNAL_WINDOW + 0.3)
+        drain_signals()
+    except Exception as e:
+        log.error(f"신호 처리 시도 오류: {e}")
 
 
 def log_signal(data, tf_key, mode, action):
@@ -1362,6 +1407,9 @@ def webhook():
             pending_signals.append({"tf": tf_key, "data": data, "t": time.time()})
             n_pending = len(pending_signals)
         log.info(f"📥 신호 대기열 추가: {tf_key} (대기 {n_pending}건)")
+        if KICK_DRAIN:
+            threading.Thread(target=_kick_drain, args=(tf_key,), daemon=True, name="kick").start()
+            start_monitor()
         return jsonify({"status": "queued", "timeframe": tf_key}), 200
     except Exception as e:
         log.error(f"웹훅 수신 오류: {e}")
@@ -1681,7 +1729,13 @@ def thread_info():
 
 
 load_state()
-start_monitor()
+# gunicorn 은 마스터 프로세스에서도 이 파일을 읽어 오므로, 거기서 스레드를 시작하면 마스터와 워커에
+# 감시·처리 스레드가 이중으로 생깁니다. gunicorn 일 때는 요청을 받는 워커에서만(before_request) 시작합니다.
+_IS_GUNICORN = "gunicorn" in os.path.basename(sys.argv[0] if sys.argv else "")
+if not _IS_GUNICORN:
+    start_monitor()
+else:
+    log.info(f"gunicorn 으로 실행 중 → 스레드는 첫 요청이 들어올 때 워커에서 시작합니다 (버전 {BOT_VERSION})")
 
 
 # ─────────────────────────────────────────
